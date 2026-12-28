@@ -11,10 +11,10 @@ import tinytuya
 from homeassistant.const import (
     CONF_HOST,
     CONF_NAME,
-    EVENT_HOMEASSISTANT_STARTED,
     EVENT_HOMEASSISTANT_STOP,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.start import async_at_started
 
 from .const import (
     API_PROTOCOL_VERSIONS,
@@ -125,7 +125,7 @@ class TuyaLocalDevice(object):
                             "tuyadevice": self._api,
                             "tuyadevicelock": self._api_lock,
                         }
-        except BaseException as e:
+        except Exception as e:
             _LOGGER.error(
                 "%s: %s while initialising device %s",
                 type(e).__name__,
@@ -139,6 +139,11 @@ class TuyaLocalDevice(object):
         if self._api.parent:
             # Retries cause problems for other children of the parent device
             self._api.parent.set_socketRetryLimit(1)
+        # Don't strip spaces from values and keys. tinytuya by default runs
+        # replace(" ", "") on json encoded data it sends to the device. This is
+        # clearly wrong, but they have taken an overly conservative approach to
+        # fixing it by making the fix "opt-in".
+        self._api.set_preserve_spaces(True)
 
         self._refresh_task = None
         self._protocol_configured = protocol_version
@@ -209,15 +214,8 @@ class TuyaLocalDevice(object):
     def start(self):
         if self._hass.is_stopping:
             return
-        elif self._hass.is_running:
-            if self._startup_listener:
-                self._startup_listener()
-                self._startup_listener = None
-            self.actually_start()
         else:
-            self._startup_listener = self._hass.bus.async_listen_once(
-                EVENT_HOMEASSISTANT_STARTED, self.actually_start
-            )
+            self._startup_listener = async_at_started(self._hass, self.actually_start)
 
     async def async_stop(self, event=None):
         _LOGGER.debug("Stopping monitor loop for %s", self.name)
@@ -225,15 +223,15 @@ class TuyaLocalDevice(object):
         self._children.clear()
         self._force_dps.clear()
         if self._refresh_task:
-            # Prevent any internal tinytuya retries
-            self._api.set_socketRetryLimit(0)
             self._api.set_socketPersistent(False)
             if self._api.parent:
-                self._api.parent.set_socketRetryLimit(0)
                 self._api.parent.set_socketPersistent(False)
             await self._refresh_task
         _LOGGER.debug("Monitor loop for %s stopped", self.name)
         self._refresh_task = None
+        if self._startup_listener:
+            self._startup_listener()
+            self._startup_listener = None
 
     def register_entity(self, entity):
         # If this is the first child entity to register, and HA is still
@@ -248,9 +246,9 @@ class TuyaLocalDevice(object):
 
         if not self._running and not self._startup_listener:
             self.start()
-        if self.has_returned_state:
+        if self.has_returned_state and entity.hass is not None:
             entity.async_schedule_update_ha_state()
-        elif should_poll:
+        elif should_poll and entity.hass is not None:
             entity.async_schedule_update_ha_state(True)
 
     async def async_unregister_entity(self, entity):
@@ -277,10 +275,14 @@ class TuyaLocalDevice(object):
                     self._remove_properties_from_pending_updates(poll)
 
                     for entity in self._children:
+                        # skip entities that are not added to hass
+                        if entity.hass is None:
+                            continue
+
                         # let entities trigger off poll contents directly
                         try:
                             entity.on_receive(poll, full_poll)
-                        except BaseException as e:
+                        except Exception as e:
                             # Don't let exceptions thrown by the entities interrupt the communication loop
                             # Just log them and move on.
                             _LOGGER.exception(
@@ -289,13 +291,22 @@ class TuyaLocalDevice(object):
                                 entity.entity_id,
                                 e,
                             )
-
                         # clear non-persistant dps that were not in a full poll
                         if full_poll:
                             for dp in entity._config.dps():
                                 if not dp.persist and dp.id not in poll:
                                     self._cached_state.pop(dp.id, None)
-                        entity.schedule_update_ha_state()
+                        # Writing the state evaluates the entity's properties,
+                        # so it can also throw exceptions.
+                        try:
+                            entity.schedule_update_ha_state()
+                        except Exception as e:
+                            _LOGGER.exception(
+                                "%s state update error for entity %s: %s",
+                                self.name,
+                                entity.entity_id,
+                                e,
+                            )
                 else:
                     _LOGGER.debug(
                         "%s received non data %s",
@@ -304,7 +315,7 @@ class TuyaLocalDevice(object):
                     )
             _LOGGER.warning("%s receive loop has terminated", self.name)
 
-        except BaseException as t:
+        except Exception as t:
             _LOGGER.exception(
                 "%s receive loop terminated by exception %s", self.name, t
             )
@@ -453,7 +464,7 @@ class TuyaLocalDevice(object):
                 if self._api.parent:
                     self._api.parent.set_socketPersistent(False)
                 raise
-            except BaseException as t:
+            except Exception as t:
                 _LOGGER.exception(
                     "%s receive loop error %s:%s",
                     self.name,
@@ -711,7 +722,7 @@ class TuyaLocalDevice(object):
                     self._api_protocol_working = True
                     self._api_working_protocol_failures = 0
                     return retval
-            except BaseException as e:
+            except Exception as e:
                 _LOGGER.debug(
                     "Retrying after exception %s %s (%d/%d)",
                     type(e).__name__,
@@ -733,7 +744,8 @@ class TuyaLocalDevice(object):
                     ):
                         self._api_protocol_working = False
                         for entity in self._children:
-                            entity.async_schedule_update_ha_state()
+                            if entity.hass is not None:
+                                entity.async_schedule_update_ha_state()
                     if last_err_code:
                         log_format = "%s Device reported error %s: %s%s"
                         log_args = (
@@ -772,13 +784,10 @@ class TuyaLocalDevice(object):
 
     def _get_pending_updates(self):
         now = time()
-        # sort pending updates according to their API identifier
-        pending_updates_sorted = sorted(
-            self._pending_updates.items(), key=lambda x: int(x[0])
-        )
+        # filter out any sent and timed out updates
         self._pending_updates = {
             key: value
-            for key, value in pending_updates_sorted
+            for key, value in self._pending_updates.items()
             if not value["sent"]
             or now - value.get("updated_at", 0) < self._FAKE_IT_TIMEOUT
         }

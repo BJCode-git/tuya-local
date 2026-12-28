@@ -3,8 +3,8 @@ import logging
 from time import time
 
 import pytest
+from homeassistant.core import CoreState
 
-# from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, EVENT_HOMEASSISTANT_STOP
 from custom_components.tuya_local.const import CONF_DEVICE_ID, DOMAIN
 from custom_components.tuya_local.device import TuyaLocalDevice, async_delete_device
 
@@ -454,13 +454,11 @@ def test_start_starts_when_ha_running(subject, patched_hass, mocker):
 
     # Did it actually start?
     subject.actually_start.assert_called_once()
-    # Did it cancel the startup listener?
-    assert subject._startup_listener is None
-    listener.assert_called_once()
 
 
 def test_start_schedules_for_later_when_ha_starting(subject, patched_hass, mocker):
     # Set up preconditions
+    patched_hass.state = CoreState.starting
     patched_hass.is_running = False
     subject.actually_start = mocker.MagicMock()
 
@@ -681,6 +679,97 @@ async def test_async_receive(subject, mock_api, mocker):
     except StopAsyncIteration:
         pass
     mock_api().set_socketPersistent.assert_called_once_with(False)
+
+
+def patch_receive(subject, mocker, polls):
+    """Make the receive loop receive a fixed list of polls, then finish."""
+
+    async def receive():
+        for poll in polls:
+            yield poll
+
+    mocker.patch.object(subject, "async_receive", side_effect=receive)
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_continues_when_entity_state_write_fails(subject, mocker):
+    """An entity that cannot write its state does not affect other entities."""
+    bad = mocker.MagicMock()
+    bad.schedule_update_ha_state.side_effect = ValueError("bad state")
+    good = mocker.MagicMock()
+    subject._children = [bad, good]
+    patch_receive(subject, mocker, [{"1": True}, {"1": False}])
+
+    await subject.receive_loop()
+
+    assert bad.schedule_update_ha_state.call_count == 2
+    assert good.schedule_update_ha_state.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_continues_when_on_receive_fails(subject, mocker):
+    """An entity that fails to process data does not affect other entities."""
+    bad = mocker.MagicMock()
+    bad.on_receive.side_effect = ValueError("bad data")
+    good = mocker.MagicMock()
+    subject._children = [bad, good]
+    patch_receive(subject, mocker, [{"1": True}, {"1": False}])
+
+    await subject.receive_loop()
+
+    assert bad.on_receive.call_count == 2
+    assert good.on_receive.call_count == 2
+    assert good.schedule_update_ha_state.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_skips_entity_not_added_to_hass(subject, mocker, caplog):
+    """HA clears hass on entities it failed to add, so they cannot be updated."""
+    failed = mocker.MagicMock()
+    failed.hass = None
+    good = mocker.MagicMock()
+    subject._children = [failed, good]
+    patch_receive(subject, mocker, [{"1": True}])
+
+    await subject.receive_loop()
+
+    failed.schedule_update_ha_state.assert_not_called()
+    good.schedule_update_ha_state.assert_called_once()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_propagates_cancellation(subject, mocker):
+    """Cancellation is not swallowed, so HA can stop the task."""
+
+    async def receive():
+        raise asyncio.CancelledError
+        yield
+
+    mocker.patch.object(subject, "async_receive", side_effect=receive)
+    with pytest.raises(asyncio.CancelledError):
+        await subject.receive_loop()
+
+
+@pytest.mark.asyncio
+async def test_async_receive_can_be_closed(subject, mock_api):
+    """The generator exits when closed, instead of continuing to poll."""
+    mock_api().status.return_value = {"dps": {"1": "INIT"}}
+    subject._running = True
+    subject._cached_state = {"updated_at": 0}
+    loop = subject.async_receive()
+    await loop.__anext__()
+    # raises RuntimeError if the generator ignores GeneratorExit
+    await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_retry_does_not_swallow_cancellation(subject, mocker):
+    """Cancellation during a poll is not treated as a failed connection."""
+    func = mocker.MagicMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await subject._retry_on_failed_connection(func, "error")
+    func.assert_called_once()
 
 
 def test_should_poll(subject):

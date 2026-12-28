@@ -978,3 +978,11 @@ Further device support has been made with the assistance of users. Please consid
 - [tarzan77cz](https://github.com/tarzan77cz) for contributing support for MG2-6HW breathing mmWave radar.
 - [oterpoter](https://github.com/oterpoter) for contributing support for Vantes Fresh Air Display ventilation.
 - [alex-taylor](https://github.com/alex-taylor) for contributing support for Amberglo Media Wall fireplace.
+- [andrewreid](https://github.com/andrewreid) for contributing support for Brilliant 22629/06 60W RGB+W combi controller.
+- [tstirrat](https://github.com/tstirrat) for contributing improvements to Brilliant 22629/06 RGB+W controller.
+- [theskipster](https://github.com/theskipster) for contributing support for GoPool IG1 pool pump.
+- [WGrobler](https://github.com/WGrobler) for contributing support for Deye solar air conditioner.
+- [cmurken](https://github.com/cmurken) for contributing support for Pro Breeze 40" Bladeless tower fan.
+- [WebWire-NL](https://github.com/WebWire-NL) for contributing support for Cecotec Conga 11090 Spin Revolution Home&Wash mopping vacuum.
+- [doaelectronics-coder](https://github.com/doaelectronics-coder) for contributing improvements to Atorch DT20HBW.
+- [zomk3](https://github.com/zomk3) for contributing improvements to communication robustness.
